@@ -7,6 +7,7 @@ import os
 import subprocess  # noqa: S404  # only fixed-argument, no-shell icacls runs below
 import sys
 import threading
+import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -114,9 +115,13 @@ WindowsOnly = pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
 @pytest.mark.parametrize(
     ("expected_error", "match", "bad_lock_file"),
     [
-        # WindowsFileLock raises the real Win32 error now, so accept its wording alongside os.open's.
+        # WindowsFileLock raises the real Win32 error now, so accept its wording alongside os.open's; NtCreateFile's
+        # path translation rejects an empty name as invalid rather than missing.
         pytest.param(
-            FileNotFoundError, "No such file or directory:|cannot find the (path|file)", "", id="blank_filename"
+            OSError,
+            "No such file or directory:|cannot find the (path|file)|Invalid argument|syntax is incorrect",
+            "",
+            id="blank_filename",
         ),
         pytest.param(ValueError, "embedded null (byte|character)", "\0", id="null_byte"),
         # Should be PermissionError on Windows
@@ -869,6 +874,144 @@ def test_windows_dangling_reparse_point_lock_file_rejected(tmp_path: Path) -> No
         FileLock(link, timeout=0).acquire()
 
     assert not target.exists()
+
+
+@WindowsOnly  # pragma: win32 cover
+def test_windows_nonblocking_acquire_does_not_wait_for_oplock(tmp_path: Path, mocker: MockerFixture) -> None:
+    nt_open = mocker.patch("filelock._windows._nt_open", return_value=(0, 0x00000108), autospec=True)
+
+    with pytest.raises(Timeout):
+        FileLock(str(tmp_path / "a")).acquire(blocking=False)
+
+    assert nt_open.call_count == 1
+
+
+@pytest.fixture
+def hold_oplock() -> Iterator[Callable[[Path], Callable[[], None]]]:  # pragma: win32 cover
+    if sys.platform != "win32":  # pragma: no cover  # only Windows-only tests request it
+        pytest.skip("Windows only")
+    else:  # the guard narrows ctypes.WinDLL for mypy
+        import ctypes
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = (
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            )
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel32.DeviceIoControl.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(Overlapped),
+        ]
+        closers: list[Callable[[], None]] = []
+
+        def hold(path: Path) -> Callable[[], None]:
+            generic_read, share_all, open_existing, flag_overlapped = 0x80000000, 0x1 | 0x2 | 0x4, 3, 0x40000000
+            handle = kernel32.CreateFileW(
+                str(path), generic_read, share_all, None, open_existing, flag_overlapped, None
+            )
+            overlapped = Overlapped(hEvent=kernel32.CreateEventW(None, True, False, None))
+            # FSCTL_REQUEST_OPLOCK_LEVEL_1 stays pending while granted; a read handle suffices to make other opens wait.
+            assert not kernel32.DeviceIoControl(handle, 0x00090000, None, 0, None, 0, None, ctypes.byref(overlapped))
+            assert ctypes.get_last_error() == 997  # ERROR_IO_PENDING
+            closed = False
+
+            def close() -> None:
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                kernel32.CloseHandle(handle)
+                # The request completes on close and writes overlapped, so wait before freeing it.
+                kernel32.WaitForSingleObject(overlapped.hEvent, 5000)
+                kernel32.CloseHandle(overlapped.hEvent)
+
+            closers.append(close)
+            return close
+
+        yield hold
+        for close in closers:
+            close()
+
+
+@pytest.fixture
+def oplocked_lock_path(
+    request: pytest.FixtureRequest, tmp_path: Path, hold_oplock: Callable[[Path], Callable[[], None]]
+) -> Path:  # pragma: win32 cover
+    lock_path = tmp_path / "a"
+    lock_path.write_text(getattr(request, "param", ""), encoding="utf-8")
+    hold_oplock(lock_path)
+    return lock_path
+
+
+@WindowsOnly  # pragma: win32 cover
+@pytest.mark.parametrize(
+    ("timeout", "blocking"), [pytest.param(0.1, True, id="timeout"), pytest.param(-1, False, id="non-blocking")]
+)
+def test_windows_oplock_on_lock_file_does_not_outlast_deadline(
+    oplocked_lock_path: Path, timeout: float, *, blocking: bool
+) -> None:
+    started = time.monotonic()
+    with pytest.raises(Timeout):
+        FileLock(str(oplocked_lock_path), is_singleton=False).acquire(timeout=timeout, blocking=blocking)
+    assert time.monotonic() - started < 5
+
+
+@WindowsOnly  # pragma: win32 cover
+def test_windows_delete_pending_is_treated_as_contention(tmp_path: Path, mocker: MockerFixture) -> None:
+    mocker.patch("filelock._windows._nt_open", return_value=(0, 0xC0000056))  # STATUS_DELETE_PENDING
+    with pytest.raises(Timeout):
+        FileLock(str(tmp_path / "a"), timeout=0.2).acquire()
+
+
+def test_windows_delete_in_progress_is_contention_not_denial(tmp_path: Path) -> None:
+    if sys.platform != "win32":  # pragma: win32 no cover
+        pytest.skip("windows-only")
+    else:  # pragma: win32 cover  # the guard narrows ctypes.windll for mypy
+        import ctypes
+
+        target = str(tmp_path / "dp.lock")
+        kernel32 = ctypes.windll.kernel32
+        delete_access, generic_read, share_all, create_always, delete_on_close = (
+            0x10000,
+            0x80000000,
+            0x1 | 0x2 | 0x4,
+            2,
+            0x04000000,
+        )
+        # Open with delete-on-close so the name is marked for deletion but the live handle keeps it around: a fresh
+        # open sees the deletion in progress (delete-pending or a sharing violation), which acquire must retry rather
+        # than mistake for a permanent PermissionError.
+        handle = kernel32.CreateFileW(
+            target, delete_access | generic_read, share_all, None, create_always, delete_on_close, None
+        )
+        assert handle not in {0, ctypes.c_void_p(-1).value}
+        try:
+            with pytest.raises(Timeout):
+                FileLock(target, timeout=0.3).acquire()
+        finally:
+            kernel32.CloseHandle(handle)
 
 
 @pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "O_NOFOLLOW"), reason="needs POSIX O_NOFOLLOW")
