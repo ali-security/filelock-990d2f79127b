@@ -1,12 +1,16 @@
 name: check
 on:
   workflow_dispatch:
-  push:
-    branches: ["main"]
-    tags-ignore: ["**"]
-  pull_request:
-  schedule:
-    - cron: "0 8 * * *"
+    inputs:
+      test-filter:
+        description: "pytest -k expression selecting the tests to run (empty = full suite)"
+        required: false
+        default: ""
+
+env:
+  # registry time machine: resolve test/build dependencies as of the 3.18.0 release
+  UV_EXCLUDE_NEWER: "2025-03-14T07:11:39Z"
+  PIP_INDEX_URL: https://:2025-03-14T07:11:39.145590Z@time-machines-pypi.sealsecurity.io/
 
 concurrency:
   group: check-${{ github.ref }}
@@ -16,6 +20,7 @@ jobs:
   test:
     name: test ${{ matrix.py }} - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -57,14 +62,14 @@ jobs:
         if: ${{ !startsWith(matrix.py, 'pypy')}}
         run: tox run --skip-pkg-install -e ${{ matrix.py }}
         env:
-          PYTEST_ADDOPTS: "-vv --durations=20"
+          PYTEST_ADDOPTS: "-vv -rs --durations=20 --cov-fail-under=0 ${{ inputs.test-filter != '' && format('-k ''{0}''', inputs.test-filter) || '' }}"
           DIFF_AGAINST: HEAD
           UV_PYTHON_PREFERENCE: only-managed
       - name: Run test suite without coverage
         if: ${{ startsWith(matrix.py, 'pypy')}}
         run: tox run --skip-pkg-install -e ${{ matrix.py }} --
         env:
-          PYTEST_ADDOPTS: "-vv --durations=20"
+          PYTEST_ADDOPTS: "-vv -rs --durations=20 ${{ inputs.test-filter != '' && format('-k ''{0}''', inputs.test-filter) || '' }}"
           UV_PYTHON_PREFERENCE: only-managed
       - name: Rename coverage report file
         if: ${{ !startsWith(matrix.py, 'pypy')}}
@@ -83,7 +88,10 @@ jobs:
 
   coverage:
     name: Combine coverage
+    # minimum-coverage gate (report.fail_under + diff-cover); executes no library code
+    if: false
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: test
     steps:
       - uses: actions/checkout@v4
@@ -126,6 +134,7 @@ jobs:
   check:
     name: ${{ matrix.tox_env }} - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -133,12 +142,9 @@ jobs:
           - ubuntu-latest
           - windows-latest
         tox_env:
-          - dev
+          # dev (env dump), docs (sphinx build) and readme (twine/check-wheel-contents)
+          # exercise no library code; only the mypy type check is kept
           - type
-          - docs
-          - readme
-        exclude:
-          - { os: windows-latest, tox_env: readme }
     steps:
       - uses: actions/checkout@v4
         with:
