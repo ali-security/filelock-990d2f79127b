@@ -7,6 +7,7 @@ import contextlib
 import logging
 import os
 import time
+from concurrent import futures
 from dataclasses import dataclass
 from threading import local
 from typing import TYPE_CHECKING, Any, Callable, NoReturn, cast
@@ -19,7 +20,6 @@ from ._windows import WindowsFileLock
 
 if TYPE_CHECKING:
     import sys
-    from concurrent import futures
     from types import TracebackType
 
     if sys.version_info >= (3, 11):  # pragma: no cover (py311+)
@@ -29,6 +29,32 @@ if TYPE_CHECKING:
 
 
 _LOGGER = logging.getLogger("filelock")
+
+
+def _submit_call(
+    loop: asyncio.AbstractEventLoop, executor: futures.Executor | None, func: Callable[[], Any]
+) -> asyncio.Future[Any]:
+    # ThreadPoolExecutor can leave a call queued when starting a worker raises; do not run it after submission fails.
+    call: futures.Future[Any] = futures.Future()
+
+    def run() -> Any:
+        if not call.set_running_or_notify_cancel():
+            return None
+        try:
+            result = func()
+        except BaseException as exc:
+            call.set_exception(exc)
+            raise
+        call.set_result(result)
+        return result
+
+    try:
+        return loop.run_in_executor(executor, run)
+    except BaseException:
+        if call.cancel():
+            raise
+        # The worker started before submission raised, so its result must settle the backend state.
+        return asyncio.wrap_future(call, loop=loop)
 
 
 @dataclass
@@ -254,13 +280,19 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
 
         """
         if self.is_locked:
+            lock_counter = self._context.lock_counter
             self._context.lock_counter -= 1
 
             if self._context.lock_counter == 0 or force:
                 lock_id, lock_filename = id(self), self.lock_file
 
                 _LOGGER.debug("Attempting to release lock %s on %s", lock_id, lock_filename)
-                await self._run_internal_method(self._release)
+                try:
+                    await self._run_internal_method(self._release)
+                except Exception:
+                    if self.is_locked:  # the backend call never ran, so this instance still holds the lock
+                        self._context.lock_counter = lock_counter
+                    raise
                 self._context.lock_counter = 0
                 _LOGGER.debug("Lock %s released on %s", lock_id, lock_filename)
 
@@ -269,7 +301,7 @@ class BaseAsyncFileLock(BaseFileLock, metaclass=AsyncFileLockMeta):
             await method()
         elif self.run_in_executor:
             loop = self.loop or asyncio.get_running_loop()
-            await loop.run_in_executor(self.executor, method)
+            await _submit_call(loop, self.executor, method)
         else:
             method()
 
